@@ -27,7 +27,7 @@ from apps.postulantes.models import (
     PublicacionMemorandumDesignacion,
 )
 from apps.postulantes.permissions import (IsAssignmentAdminOrRelatedReadOnly,
-    IsStaffOrReadOnly, IsWorkflowAdminOrReadOnlyOwner,
+    IsStaffOrReadOnly, IsStaffOrStudentCreateOrReadOnly, IsWorkflowAdminOrReadOnlyOwner,
     postulaciones_in_scope)
 from apps.postulantes.serializers import (
     AsignacionPostulacionSerializer,
@@ -65,7 +65,7 @@ from apps.documentos.serializers import TipoDocumentoHistoricoSerializer, SubirD
 from apps.documentos.services import DocumentoService
 from apps.postulantes.models import SeguimientoEtapa
 from core.pagination import StandardResultsSetPagination
-from core.permissions import IsStaff, is_staff_user
+from core.permissions import IsStaff, is_staff_user, is_student_user
 from core.responses import error_response
 
 
@@ -95,7 +95,7 @@ class PostulacionViewSet(viewsets.ModelViewSet):
 
     queryset = Postulacion.objects.all()
     serializer_class = PostulacionSerializer
-    permission_classes = [IsAuthenticated, IsStaffOrReadOnly]
+    permission_classes = [IsAuthenticated, IsStaffOrStudentCreateOrReadOnly]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     search_fields = [
         "codigo",
@@ -107,11 +107,6 @@ class PostulacionViewSet(viewsets.ModelViewSet):
         "estudiante__apellido_materno",
     ]
     ordering_fields = ["codigo", "fecha_postulacion", "created_at"]
-
-    def get_permissions(self):
-        if self.action == "destroy":
-            return [IsAuthenticated()]
-        return super().get_permissions()
 
     def get_queryset(self):
         queryset = Postulacion.objects.select_related(
@@ -173,10 +168,19 @@ class PostulacionViewSet(viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         """Crea una postulación usando la lógica de negocio del servicio."""
-        serializer = self.get_serializer(data=request.data)
+        data = request.data
+        if is_student_user(request.user):
+            data = request.data.copy()
+            data["estudiante"] = request.user.pk
+        serializer = self.get_serializer(data=data)
         serializer.is_valid(raise_exception=True)
 
         modalidad = serializer.validated_data["modalidad"]
+        if is_student_user(request.user):
+            if not modalidad.activo:
+                raise DRFValidationError({"modalidad": ["La modalidad seleccionada no está activa."]})
+            if not serializer.validated_data["periodo"].activo:
+                raise DRFValidationError({"periodo": ["El período seleccionado no está activo."]})
         configuracion = ModalidadConfigurationValidator.validate_modalidad(modalidad)
         if not ModalidadPolicyRegistry.has_policy(modalidad) or not configuracion.valida:
             raise DRFValidationError({

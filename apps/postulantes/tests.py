@@ -621,11 +621,34 @@ class TestArranqueModalidades(APITestCase):
         self.assertEqual(duplicate.status_code, 400)
         self.assertEqual(Postulacion.objects.count(), 1)
 
-    def test_estudiante_no_puede_crear_ni_inicializar(self):
+    def test_estudiante_crea_solo_para_si_y_no_puede_editar(self):
         modalidad = self.configurar("EXAMEN_GRADO")
         self.client.force_authenticate(self.student)
-        self.assertEqual(self.crear(modalidad).status_code, 403)
-        self.assertFalse(Postulacion.objects.exists())
+        response = self.crear(modalidad, student=self.admin)
+        self.assertEqual(response.status_code, 201, response.data)
+        postulacion = Postulacion.objects.get(pk=response.data["id"])
+        self.assertEqual(postulacion.estudiante_id, self.student.pk)
+        self.assertEqual(postulacion.seguimientos_etapa.get(etapa__codigo="INSCRIPCION").abierta_por_id, self.student.pk)
+        self.assertEqual(self.client.patch(f"/api/v1/postulaciones/{postulacion.pk}/", {"observaciones_generales": "No permitido"}, format="json").status_code, 403)
+        delete_response = self.client.delete(f"/api/v1/postulaciones/{postulacion.pk}/")
+        self.assertEqual(delete_response.status_code, 403)
+        self.assertTrue(Postulacion.objects.filter(pk=postulacion.pk).exists())
+        self.assertEqual(self.client.post("/api/v1/postulaciones/historicas/", {
+            "estudiante": self.student.pk, "modalidad": modalidad.pk, "periodo": self.periodo.pk,
+        }, format="json").status_code, 403)
+
+    def test_estudiante_inicia_el_workflow_de_proyecto_sin_alterar_su_contrato(self):
+        modalidad = self.configurar("PROYECTO_GRADO")
+        self.client.force_authenticate(self.student)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.crear(modalidad, student=self.admin)
+        self.assertEqual(response.status_code, 201, response.data)
+        post = Postulacion.objects.get(pk=response.data["id"])
+        self.assertEqual(post.estudiante_id, self.student.pk)
+        self.assertEqual(post.regimen_workflow, Postulacion.RegimenWorkflowChoices.PG_HITOS_V1)
+        self.assertEqual(post.seguimientos_etapa.count(), 8)
+        self.assertEqual(post.seguimientos_etapa.get(etapa__codigo="INSCRIPCION").estado, "EN_PROCESO")
+        self.assertEqual(post.seguimientos_etapa.get(etapa__codigo="INSCRIPCION").abierta_por_id, self.student.pk)
 
     def test_excelencia_permanece_sin_flujo_ni_criterio_automatico(self):
         modalidad = self.configurar("EXCELENCIA_ACADEMICA")

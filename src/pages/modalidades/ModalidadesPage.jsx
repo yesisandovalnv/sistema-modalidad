@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, Download, Eye, FileText, Pencil, Upload } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { DataState, Modal, PageHeader, Pager, SearchBar } from '../../components/crud/CrudShell'
-import { crudService, endpoints, modalidadesService } from '../../services/crudService'
+import PostulacionFormModal from '../../components/postulaciones/PostulacionFormModal'
+import { crudService, endpoints, listAll, modalidadesService } from '../../services/crudService'
 import { useAuth } from '../../hooks/useAuth'
+import { postulacionesService } from '../../services/postulacionesService'
 import PdfThumbnail from './PdfThumbnail'
 import { createPdfThumbnailCache } from './pdfThumbnailCache'
 
@@ -77,14 +79,17 @@ function EditModal({ modalidad, onClose, onSaved }) {
 }
 
 export default function ModalidadesPage() {
-	const { hasPermission, user } = useAuth()
+	const { hasPermission, roleCode, user } = useAuth()
 	// eslint-disable-next-line react-hooks/exhaustive-deps -- Private cache must reset on authenticated identity changes.
 	const thumbnailCache = useMemo(() => createPdfThumbnailCache(), [user])
 	useEffect(() => () => thumbnailCache.clear(), [thumbnailCache])
 	const canManage = hasPermission('puede_gestionar_catalogos')
+	const isStudent = roleCode === 'ESTUDIANTE'
 	const [query, setQuery] = useState(''); const [search, setSearch] = useState(''); const [page, setPage] = useState(1)
 	const [data, setData] = useState({ results: [] }); const [documents, setDocuments] = useState({}); const [loading, setLoading] = useState(true); const [error, setError] = useState(''); const [revision, setRevision] = useState(0)
 	const [documentModal, setDocumentModal] = useState(null); const [editModal, setEditModal] = useState(null); const [actionError, setActionError] = useState(''); const [expandedDocuments, setExpandedDocuments] = useState(null)
+	const [creationOpen, setCreationOpen] = useState(false); const [creationCatalogs, setCreationCatalogs] = useState({ modalities: [], periods: [], capabilities: {} }); const [creationLoading, setCreationLoading] = useState(false); const [creationSaving, setCreationSaving] = useState(false); const [creationError, setCreationError] = useState(''); const [creationFieldErrors, setCreationFieldErrors] = useState({}); const [creationSuccess, setCreationSuccess] = useState(''); const [creationForm, setCreationForm] = useState({ modalidad: '', periodo: '' })
+	const creationRequestInFlight = useRef(false)
 
 	const load = useCallback(async (signal) => {
 		setLoading(true); setError('')
@@ -100,6 +105,44 @@ export default function ModalidadesPage() {
 	useEffect(() => { const controller = new AbortController(); load(controller.signal); return () => controller.abort() }, [load, revision])
 
 	const refresh = () => { setActionError(''); setRevision((value) => value + 1) }
+	const openCreation = async () => {
+		if (creationLoading || creationSaving || creationSuccess) return
+		setCreationOpen(true); setCreationLoading(true); setCreationError(''); setCreationFieldErrors({}); setCreationForm({ modalidad: '', periodo: '' })
+		try {
+			const [modalities, periods] = await Promise.all([
+				listAll(endpoints.modalidades, { activo: true, ordering: 'nombre' }),
+				listAll(endpoints.periodos, { activo: true, ordering: '-gestion,-semestre' }),
+			])
+			const capabilities = await Promise.all(modalities.map((item) => postulacionesService.obtenerCapacidadesModalidad(item.id)))
+			setCreationCatalogs({ modalities, periods, capabilities: Object.fromEntries(modalities.map((item, index) => [item.id, capabilities[index]])) })
+		} catch (value) { setCreationError(value.message || 'No se pudieron cargar las opciones de postulación.') }
+		finally { setCreationLoading(false) }
+	}
+	const submitCreation = async (event) => {
+		event.preventDefault()
+		if (creationRequestInFlight.current || creationSaving || creationLoading || creationSuccess) return
+		const fieldErrors = {}
+		if (!creationForm.modalidad) fieldErrors.modalidad = ['Seleccione una modalidad.']
+		if (!creationForm.periodo) fieldErrors.periodo = ['Seleccione un período activo.']
+		if (Object.keys(fieldErrors).length) {
+			setCreationFieldErrors(fieldErrors)
+			return
+		}
+		creationRequestInFlight.current = true
+		setCreationSaving(true); setCreationError(''); setCreationFieldErrors({})
+		try {
+			await crudService.create(endpoints.postulaciones, { estudiante: user?.id, modalidad: Number(creationForm.modalidad), periodo: Number(creationForm.periodo) })
+			setCreationOpen(false)
+			setCreationSuccess('Postulación creada. El proceso de la modalidad ya fue iniciado; puedes consultar el expediente en Postulantes.')
+			refresh()
+		} catch (value) {
+			creationRequestInFlight.current = false
+			setCreationError(value.message || 'No se pudo crear la postulación.')
+			setCreationFieldErrors(value.fields || {})
+		} finally {
+			setCreationSaving(false)
+		}
+	}
 	const visible = useMemo(() => data.results || [], [data.results])
 	const readDocument = async (item, open) => {
 		setActionError('')
@@ -109,7 +152,9 @@ export default function ModalidadesPage() {
 
 	return <section className="mx-auto max-w-6xl space-y-5">
 		<PageHeader title="Modalidades" description="Consulta las modalidades de graduación y sus requisitos oficiales." />
+		{isStudent && <div className="flex justify-end"><Button onClick={openCreation} disabled={Boolean(creationSuccess)}>Nueva postulación</Button></div>}
 		<SearchBar value={query} onChange={setQuery} onSearch={() => { setSearch(query.trim()); setPage(1) }} />
+		{creationSuccess && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{creationSuccess}</p>}
 		{actionError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{actionError}</p>}
 		<DataState loading={loading} error={error} empty={!visible.length} onRetry={refresh}>
 			<div className="space-y-3">{visible.map((item) => {
@@ -151,6 +196,12 @@ export default function ModalidadesPage() {
                     </article>
 			})}<Pager data={data} page={page} onPage={setPage} /></div>
 		</DataState>
+		{creationOpen && <PostulacionFormModal
+			isStudent noValidate loadingOptions={creationLoading} form={creationForm} catalogs={{ modalidades: creationCatalogs.modalities, periodos: creationCatalogs.periods, capacidades: creationCatalogs.capabilities }}
+			onChange={(name, value) => { setCreationForm((old) => ({ ...old, [name]: value })); setCreationFieldErrors((old) => ({ ...old, [name]: undefined })); setCreationError('') }}
+			onSave={submitCreation} saving={creationSaving} error={creationError} fieldErrors={creationFieldErrors}
+			onClose={() => setCreationOpen(false)}
+		/>}
 		{documentModal && <DocumentModal {...documentModal} onClose={() => setDocumentModal(null)} onSaved={() => { setDocumentModal(null); refresh() }} />}
 		{editModal && <EditModal modalidad={editModal} onClose={() => setEditModal(null)} onSaved={() => { setEditModal(null); refresh() }} />}
 	</section>

@@ -2,14 +2,16 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
 import ModalidadesPage from './ModalidadesPage'
-import { crudService, modalidadesService } from '../../services/crudService'
+import { crudService, listAll, modalidadesService } from '../../services/crudService'
+import { postulacionesService } from '../../services/postulacionesService'
 import { AuthContext } from '../../context/AuthContext'
 
 vi.mock('./PdfThumbnail', () => ({ default: () => null }))
 
 vi.mock('../../services/crudService', () => ({
-  endpoints: { modalidades: '/modalidades/' },
-  crudService: { list: vi.fn(), update: vi.fn() },
+  endpoints: { modalidades: '/modalidades/', periodos: '/periodos/', postulaciones: '/postulaciones/' },
+  crudService: { list: vi.fn(), update: vi.fn(), create: vi.fn() },
+  listAll: vi.fn(),
   modalidadesService: {
     obtenerDocumentosOficiales: vi.fn(),
     publicarDocumentoOficial: vi.fn(),
@@ -17,6 +19,7 @@ vi.mock('../../services/crudService', () => ({
     descargarDocumentoOficial: vi.fn(),
   },
 }))
+vi.mock('../../services/postulacionesService', () => ({ postulacionesService: { obtenerCapacidadesModalidad: vi.fn() } }))
 
 const modalities = [
   { id: 1, codigo: 'EXAMEN_GRADO', nombre: 'Examen de Grado', descripcion: 'Examen profesional.', activo: true },
@@ -27,8 +30,8 @@ const modalities = [
   { id: 6, codigo: 'TRABAJO_DIRIGIDO', nombre: 'Trabajo Dirigido', descripcion: 'Trabajo.', activo: true },
 ]
 
-const renderPage = (canManage = false) => render(
-  <AuthContext.Provider value={{ hasPermission: (permission) => permission === 'puede_ver_modalidades' || (canManage && permission === 'puede_gestionar_catalogos') }}>
+const renderPage = (canManage = false, student = false) => render(
+  <AuthContext.Provider value={{ roleCode: student ? 'ESTUDIANTE' : canManage ? 'ADMINISTRADOR' : 'DOCENTE', user: { id: 73 }, hasPermission: (permission) => permission === 'puede_ver_modalidades' || (canManage && permission === 'puede_gestionar_catalogos') }}>
     <ModalidadesPage />
   </AuthContext.Provider>,
 )
@@ -37,6 +40,9 @@ beforeEach(() => {
   vi.clearAllMocks()
   crudService.list.mockResolvedValue({ count: modalities.length, next: null, previous: null, results: modalities })
   crudService.update.mockResolvedValue(modalities[0])
+  crudService.create.mockResolvedValue({ id: 99 })
+  listAll.mockImplementation(async (endpoint) => endpoint === '/modalidades/' ? modalities : [{ id: 8, gestion: 2026, semestre: 'II' }])
+  postulacionesService.obtenerCapacidadesModalidad.mockResolvedValue({ soportada: true, configuracion_valida: true })
   modalidadesService.obtenerDocumentosOficiales.mockResolvedValue([])
   modalidadesService.publicarDocumentoOficial.mockResolvedValue({ id: 4, nombre: 'Requisitos oficiales', updated_at: '2026-09-16T12:00:00Z' })
   modalidadesService.descargarDocumentoOficial.mockResolvedValue({ blob: new Blob(['%PDF-']), filename: 'requisitos.pdf' })
@@ -48,6 +54,87 @@ it('renderiza las seis modalidades y no muestra Nuevo ni Eliminar', async () => 
   expect(screen.getAllByRole('article')).toHaveLength(6)
   expect(screen.queryByRole('button', { name: 'Nuevo registro' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Eliminar' })).not.toBeInTheDocument()
+})
+
+it('muestra Nueva postulación encima del buscador y crea a nombre del estudiante', async () => {
+  const user = userEvent.setup()
+  renderPage(false, true)
+  const button = await screen.findByRole('button', { name: 'Nueva postulación' })
+  const search = screen.getByRole('textbox')
+  expect(button.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  await user.click(button)
+  const dialog = await screen.findByRole('dialog', { name: 'Nueva postulación' })
+  await waitFor(() => expect(listAll).toHaveBeenCalledWith('/periodos/', { activo: true, ordering: '-gestion,-semestre' }))
+  await user.selectOptions(within(dialog).getByLabelText('Modalidad'), '4')
+  await user.selectOptions(within(dialog).getByLabelText('Gestión / Semestre'), '8')
+  await user.click(within(dialog).getByRole('button', { name: 'Guardar' }))
+  await waitFor(() => expect(crudService.create).toHaveBeenCalledWith('/postulaciones/', { estudiante: 73, modalidad: 4, periodo: 8 }))
+  expect(await screen.findByText(/Postulación creada/)).toBeInTheDocument()
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Nueva postulación' })).toBeDisabled()
+  await waitFor(() => expect(crudService.list).toHaveBeenCalledTimes(2))
+})
+
+it('muestra Guardar mientras carga catálogos y valida campos vacíos sin enviar', async () => {
+  const user = userEvent.setup()
+  let resolveCapabilities
+  postulacionesService.obtenerCapacidadesModalidad.mockReturnValue(new Promise((resolve) => { resolveCapabilities = resolve }))
+  renderPage(false, true)
+  await user.click(await screen.findByRole('button', { name: 'Nueva postulación' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Nueva postulación' })
+  expect(within(dialog).getByRole('button', { name: 'Guardar' })).toBeDisabled()
+  expect(within(dialog).queryByRole('button', { name: 'Guardando…' })).not.toBeInTheDocument()
+  expect(within(dialog).getByRole('status')).toHaveTextContent('Cargando opciones')
+  await waitFor(() => expect(postulacionesService.obtenerCapacidadesModalidad).toHaveBeenCalled())
+  resolveCapabilities({ soportada: true, configuracion_valida: true })
+  await waitFor(() => expect(within(dialog).queryByRole('status')).not.toBeInTheDocument())
+
+  await user.click(within(dialog).getByRole('button', { name: 'Guardar' }))
+  expect(within(dialog).getByText('Seleccione una modalidad.')).toBeInTheDocument()
+  expect(within(dialog).getByText('Seleccione un período activo.')).toBeInTheDocument()
+  expect(crudService.create).not.toHaveBeenCalled()
+  expect(screen.getByRole('dialog')).toBeInTheDocument()
+})
+
+it('mantiene Guardando durante el envío y bloquea solicitudes repetidas', async () => {
+  const user = userEvent.setup()
+  let resolveRequest
+  crudService.create.mockReturnValue(new Promise((resolve) => { resolveRequest = resolve }))
+  renderPage(false, true)
+  await user.click(await screen.findByRole('button', { name: 'Nueva postulación' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Nueva postulación' })
+  await waitFor(() => expect(listAll).toHaveBeenCalledWith('/periodos/', { activo: true, ordering: '-gestion,-semestre' }))
+  await user.selectOptions(within(dialog).getByLabelText('Modalidad'), '4')
+  await user.selectOptions(within(dialog).getByLabelText('Gestión / Semestre'), '8')
+  await user.click(within(dialog).getByRole('button', { name: 'Guardar' }))
+
+  expect(within(dialog).getByRole('button', { name: 'Guardando…' })).toBeDisabled()
+  fireEvent.submit(dialog.querySelector('form'))
+  expect(crudService.create).toHaveBeenCalledTimes(1)
+  resolveRequest({ id: 101 })
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  expect(screen.getByRole('button', { name: 'Nueva postulación' })).toBeDisabled()
+})
+
+it('muestra errores del backend, restaura Guardar y permite reintentar', async () => {
+  const user = userEvent.setup()
+  crudService.create
+    .mockRejectedValueOnce({ message: 'El período ya no está activo.', fields: { periodo: ['Seleccione un período activo.'] } })
+    .mockResolvedValueOnce({ id: 102 })
+  renderPage(false, true)
+  await user.click(await screen.findByRole('button', { name: 'Nueva postulación' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Nueva postulación' })
+  await waitFor(() => expect(listAll).toHaveBeenCalledWith('/periodos/', { activo: true, ordering: '-gestion,-semestre' }))
+  await user.selectOptions(within(dialog).getByLabelText('Modalidad'), '4')
+  await user.selectOptions(within(dialog).getByLabelText('Gestión / Semestre'), '8')
+  await user.click(within(dialog).getByRole('button', { name: 'Guardar' }))
+
+  expect(await within(dialog).findByText('El período ya no está activo.')).toBeInTheDocument()
+  expect(within(dialog).getByText('Seleccione un período activo.')).toBeInTheDocument()
+  expect(within(dialog).getByRole('button', { name: 'Guardar' })).toBeEnabled()
+  await user.click(within(dialog).getByRole('button', { name: 'Guardar' }))
+  await waitFor(() => expect(crudService.create).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
 })
 
 it('inicia contraído, permite teclado y clic, y mantiene solo una modalidad expandida', async () => {

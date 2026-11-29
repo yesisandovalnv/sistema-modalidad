@@ -12,6 +12,7 @@ class NotificationRecipientResolver:
     DEFENSE_EVENTS={EventTypes.DEFENSA_PROGRAMADA,EventTypes.DEFENSA_REPROGRAMADA,EventTypes.DEFENSA_SUSPENDIDA,EventTypes.DEFENSA_CANCELADA,EventTypes.DEFENSA_FINALIZADA,EventTypes.EVALUACION_CONSOLIDADA}
     ASSIGNMENT_EVENTS={EventTypes.ACTOR_ASIGNADO,EventTypes.ACTOR_REEMPLAZADO,EventTypes.ASIGNACION_FINALIZADA}
     REVIEW_EVENTS={EventTypes.INFORME_REVISION_TRIBUNAL_REGISTRADO, EventTypes.INFORME_REVISION_TRIBUNAL_ACTUALIZADO}
+    DOCUMENT_EVENTS={EventTypes.DOCUMENTO_SUBIDO,EventTypes.DOCUMENTO_NUEVA_VERSION,EventTypes.DOCUMENTO_OBSERVADO,EventTypes.DOCUMENTO_APROBADO,EventTypes.DOCUMENTO_RECHAZADO}
     @classmethod
     def resolve(cls,event):
         ids=set(); post=None
@@ -20,6 +21,12 @@ class NotificationRecipientResolver:
             post=Postulacion.objects.select_related("estudiante").filter(pk=event.postulacion_id).first()
             if post and post.estudiante.is_active: ids.add(post.estudiante_id)
         if event.event_type in cls.ASSIGNMENT_EVENTS and event.payload.get("usuario_id"): ids.add(int(event.payload["usuario_id"]))
+        if event.event_type in cls.DOCUMENT_EVENTS:
+            ids.update(CustomUser.objects.filter(
+                role__codigo="ADMINISTRADOR",
+                role__activo=True,
+                is_active=True,
+            ).values_list("pk", flat=True))
         if post:
             roles={"TUTOR"}
             if event.event_type in cls.DEFENSE_EVENTS: roles.update({"TRIBUNAL","DOCENTE_MODALIDAD","PRESIDENTE","SECRETARIO"})

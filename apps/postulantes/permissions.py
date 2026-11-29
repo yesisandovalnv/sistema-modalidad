@@ -30,6 +30,19 @@ class IsStaffOrReadOnly(BasePermission):
         ))
 
 
+class IsStaffOrStudentCreateOrReadOnly(BasePermission):
+    """Permite a estudiantes crear su propia postulación; otras escrituras son staff-only."""
+
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+        if request.method in SAFE_METHODS:
+            return True
+        if is_staff_user(request.user):
+            return True
+        return getattr(view, "action", "") == "create" and is_student_user(request.user)
+
+
 class IsWorkflowAdminOrReadOnlyOwner(BasePermission):
     """Permite lectura autenticada y restringe acciones operativas a administracion."""
 

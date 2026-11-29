@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Eye, FolderOpen, Pencil } from 'lucide-react'
 import { Button } from '../../components/ui/button'
-import { DataState, Field, Modal, PageHeader, Pager, SearchBar } from '../../components/crud/CrudShell'
+import { DataState, Modal, PageHeader, Pager, SearchBar } from '../../components/crud/CrudShell'
+import PostulacionFormModal from '../../components/postulaciones/PostulacionFormModal'
 import { crudService, endpoints, listAll } from '../../services/crudService'
 import { useAuth } from '../../hooks/useAuth'
 import apiClient from '../../services/api'
@@ -529,146 +530,17 @@ export default function PostulantesPage() {
           </form>
         </Modal>
       )}
-      {form && (
-        <Modal
-          title={editing ? 'Editar postulación' : 'Nueva postulación'}
-          onClose={() => { if (!saving) { setSelected(null); setForm(null) } }}
-        >
-          <form className="mt-4 grid gap-4 sm:grid-cols-2" onSubmit={save}>
-            {editing && <FormField error={fieldErrors.codigo}>
-              <Field label="Código" required value={form.codigo} onChange={(event) => change('codigo', event.target.value)} />
-            </FormField>}
-            {editing ? (
-              <div className="rounded-lg border bg-slate-50 p-4 sm:col-span-2 dark:border-slate-800 dark:bg-slate-950">
-                <p className="text-sm font-semibold">Datos de solo lectura</p>
-                <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <Info label="Estudiante" value={studentLabel(selected)} />
-                  <Info label="Modalidad" value={modalityLabel(selected)} />
-                  <Info label="Gestión y semestre" value={periodLabel(selected)} />
-                  <Info label="Tipo de registro" value={tipoRegistroLabel(selected)} />
-                  <Info label="Estado técnico" value={stateLabel(selected)} />
-                </dl>
-                <p className="mt-3 text-xs text-slate-500">Estudiante, modalidad, periodo y estado no se modifican desde esta edición básica.</p>
-              </div>
-            ) : <div>
-              <label className="text-sm" htmlFor="student-search">Buscar estudiante</label>
-              <input
-                id="student-search"
-                value={studentQuery}
-                onChange={(event) => setStudentQuery(event.target.value)}
-                placeholder="Código, CI o nombre"
-                className="mt-1 w-full rounded-lg border px-3 py-2 dark:bg-slate-950"
-              />
-              <label className="mt-2 block text-sm" htmlFor="student-select">Estudiante</label>
-              <select
-                id="student-select"
-                required
-                value={form.estudiante}
-                onChange={(event) => change('estudiante', event.target.value)}
-                className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"
-              >
-                <option value="">Seleccione un estudiante</option>
-                {visibleStudents.map((item) => (
-                  <option key={item.id} value={item.id}>{formatStudentLabel(item)}</option>
-                ))}
-              </select>
-              <FieldError value={fieldErrors.estudiante} />
-              {!catalogs.estudiantes.length && (
-                <p className="mt-1 text-sm text-slate-500">No se encontraron estudiantes activos.</p>
-              )}
-            </div>}
-            {!editing && canManage && (
-              <label className="text-sm sm:col-span-2">
-                Tipo de registro
-                <select
-                  value={form.tipo_registro || 'SEGUIMIENTO'}
-                  onChange={(event) => change('tipo_registro', event.target.value)}
-                  className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"
-                >
-                  <option value="SEGUIMIENTO">Proceso con seguimiento</option>
-                  <option value="HISTORICO">Registro histórico</option>
-                </select>
-              </label>
-            )}
-            {!editing && <Select
-              label="Modalidad"
-              value={form.modalidad}
-              items={catalogs.modalidades}
-              format={(item) => {
-                const capability = catalogs.capacidades[item.id]
-                return capability?.soportada && capability?.configuracion_valida
-                  ? item.nombre
-                  : `${item.nombre} — Próximamente / No configurada`
-              }}
-              isDisabled={(item) => {
-                const capability = catalogs.capacidades[item.id]
-                return !capability?.soportada || !capability?.configuracion_valida
-              }}
-              onChange={(value) => change('modalidad', value)}
-              error={fieldErrors.modalidad}
-            />}
-            {!editing && <Select
-              label="Gestión / Semestre"
-              value={form.periodo}
-              items={activePeriods}
-              format={formatPeriodoLabel}
-              onChange={(value) => change('periodo', value)}
-              error={fieldErrors.periodo}
-            />}
-            <label className="text-sm sm:col-span-2">
-              Observaciones
-              <textarea
-                value={form.observaciones_generales}
-                onChange={(event) => change('observaciones_generales', event.target.value)}
-                className="mt-1 w-full rounded-lg border p-3 dark:bg-slate-950"
-              />
-            </label>
-            {!editing && !activePeriods.length && (
-              <p role="status" className="text-sm text-amber-700 sm:col-span-2">
-                No existen periodos académicos activos.
-              </p>
-            )}
-            {error && <p role="alert" className="text-red-600 sm:col-span-2">{error}</p>}
-            <div className="flex flex-wrap justify-end gap-2 sm:col-span-2">
-              <Button type="button" variant="outline" disabled={saving} onClick={() => { setSelected(null); setForm(null) }}>Cancelar</Button>
-              <Button disabled={saving || (!editing && !activePeriods.length)}>
-              {saving ? 'Guardando…' : 'Guardar'}
-              </Button>
-            </div>
-          </form>
-        </Modal>
-      )}
+      {form && <PostulacionFormModal
+        editing={editing} form={form} catalogs={catalogs} activePeriods={activePeriods}
+        eligibleStudents={eligibleStudents} visibleStudents={visibleStudents} studentQuery={studentQuery}
+        onStudentQuery={setStudentQuery} onChange={change} onSave={save} saving={saving} error={error} fieldErrors={fieldErrors}
+        labels={editing ? { student: studentLabel(selected), modality: modalityLabel(selected), period: periodLabel(selected), type: tipoRegistroLabel(selected), state: stateLabel(selected) } : {}}
+        onClose={() => { if (!saving) { setSelected(null); setForm(null) } }}
+      />}
     </section>
   )
 }
 
 function Info({ label, value }) {
   return <div><dt className="text-slate-500">{label}</dt><dd>{value}</dd></div>
-}
-
-function FieldError({ value }) {
-  const message = Array.isArray(value) ? value.join(' ') : value
-  return message ? <p role="alert" className="mt-1 text-sm text-red-600">{message}</p> : null
-}
-
-function FormField({ error, children }) {
-  return <div>{children}<FieldError value={error} /></div>
-}
-
-function Select({ label, value, items, format, isDisabled = () => false, onChange, error }) {
-  return (
-    <label className="text-sm">
-      {label}
-      <select
-        required
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="mt-1 w-full rounded-lg border p-2 dark:bg-slate-950"
-      >
-        <option value="">Seleccione</option>
-        {items.map((item) => <option key={item.id} value={item.id} disabled={isDisabled(item)}>{format(item)}</option>)}
-      </select>
-      <FieldError value={error} />
-    </label>
-  )
 }

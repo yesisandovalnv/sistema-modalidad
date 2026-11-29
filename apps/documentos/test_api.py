@@ -1137,6 +1137,21 @@ class TestDocumentoUpload(DocumentoAPITestCase):
             ).exists()
         )
 
+    def test_subida_inicial_notifica_al_estudiante_y_administrador(self) -> None:
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.upload_document(
+                self.student_user,
+                self.postulacion.id,
+                self.tipo_pdf.id,
+                self.create_pdf_file(),
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        notificacion = Notificacion.objects.get(tipo="DOCUMENTO_SUBIDO", destinatario=self.student_user)
+        admin_notificacion = Notificacion.objects.get(tipo="DOCUMENTO_SUBIDO", destinatario=self.admin_user)
+        self.assertEqual(notificacion.postulacion_id, self.postulacion.pk)
+        self.assertEqual(admin_notificacion.deduplication_key, notificacion.deduplication_key)
+
     def test_admin_autoriza_carga_inicial_y_la_autoaprueba_con_trazabilidad(self) -> None:
         with patch("apps.documentos.services.publish_domain_event") as publish:
             response = self.upload_document(
