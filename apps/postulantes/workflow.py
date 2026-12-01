@@ -152,6 +152,10 @@ class WorkflowService:
                 from apps.postulantes.proyecto_grado_workflow import ProyectoGradoWorkflowOrchestrator
 
                 ProyectoGradoWorkflowOrchestrator.autoabrir_siguiente(seguimiento, usuario)
+            elif seguimiento.postulacion.modalidad.codigo == "GRADUACION_VIA_DIPLOMADO":
+                from apps.modalidades.diplomado_service import DiplomadoService
+
+                DiplomadoService.autoabrir_modulo_2(seguimiento, usuario)
 
             return seguimiento
 
