@@ -68,6 +68,53 @@ class DiplomadoService:
         return module
 
     @classmethod
+    @transaction.atomic
+    def autoabrir_modulo_2(cls, seguimiento_aprobado, usuario):
+        """Inicia el módulo siguiente a una etapa de módulo aprobada."""
+        destino_por_origen = {
+            "MODULO_1": "MODULO_2",
+            "MODULO_2": "MODULO_3",
+            "MODULO_3": "MODULO_4",
+            "MODULO_4": "TALLER_INVESTIGACION",
+            "TALLER_INVESTIGACION": "REVISION_MONOGRAFIA",
+            "REVISION_MONOGRAFIA": "DEFENSA_PUBLICA",
+            "DEFENSA_PUBLICA": "CIERRE_DOCUMENTAL",
+        }
+        codigo_destino = destino_por_origen.get(seguimiento_aprobado.etapa.codigo)
+        if codigo_destino is None:
+            return None
+        if seguimiento_aprobado.estado != SeguimientoEtapa.EstadoChoices.APROBADA:
+            return None
+
+        postulacion = Postulacion.objects.select_for_update().select_related("modalidad").get(
+            pk=seguimiento_aprobado.postulacion_id,
+        )
+        cls._validate(postulacion)
+        transiciones = DiplomadoPolicy().get_transiciones_permitidas()
+        siguientes = transiciones.get(seguimiento_aprobado.etapa.codigo, ())
+        if codigo_destino not in siguientes:
+            return None
+
+        siguiente = (
+            postulacion.seguimientos_etapa.select_for_update()
+            .select_related("etapa", "postulacion__modalidad")
+            .filter(etapa__codigo=codigo_destino, activo=True)
+            .order_by("-numero_intento", "-pk")
+            .first()
+        )
+        if siguiente is None:
+            raise ValidationError(f"No existe seguimiento activo para {codigo_destino}.")
+        if siguiente.estado != SeguimientoEtapa.EstadoChoices.PENDIENTE:
+            return siguiente
+
+        return WorkflowService.iniciar_etapa(siguiente, usuario)
+
+    @classmethod
+    def autoabrir_siguiente_modulo(cls, seguimiento_aprobado, usuario):
+        """Alias descriptivo para probar y reutilizar el avance modular."""
+        return cls.autoabrir_modulo_2(seguimiento_aprobado, usuario)
+
+    @classmethod
     def overview(cls, postulacion):
         cls._validate(postulacion)
         modules = cls.ensure_modules(postulacion)

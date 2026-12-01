@@ -13,6 +13,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 
 from apps.academico.models import Modalidad, Periodo
 from apps.documentos.models import DocumentoPostulacion, EstadoDocumento, TipoDocumento, VersionDocumento
+from apps.documentos.services import DocumentoService
 from apps.modalidades.diplomado import DOCUMENTS_BY_STAGE, DiplomadoPolicy
 from apps.modalidades.diplomado_api import DiplomadoOverviewView
 from apps.modalidades.diplomado_service import DiplomadoService
@@ -257,16 +258,17 @@ class DiplomadoTest(TestCase):
                         asignaciones=self.post.asignaciones.filter(activo=True),
                     )
 
-    def _crear_documento_inscripcion(self, codigo, estado="APR", requiere_correccion=False):
+    def _crear_documento_inscripcion(self, codigo, estado="APR", requiere_correccion=False, postulacion=None):
+        postulacion = postulacion or self.post
         documento = DocumentoPostulacion.objects.create(
-            postulacion=self.post,
+            postulacion=postulacion,
             tipo_documento=TipoDocumento.objects.get(codigo=codigo),
             estado=EstadoDocumento.objects.get(codigo=estado),
             requiere_correccion=requiere_correccion,
         )
         VersionDocumento.objects.create(
             documento=documento,
-            subido_por=self.student,
+            subido_por=postulacion.estudiante,
             numero_version=1,
             archivo=SimpleUploadedFile(f"{codigo}.pdf", b"pdf"),
             nombre_original=f"{codigo}.pdf",
@@ -376,7 +378,9 @@ class DiplomadoTest(TestCase):
         self.post.seguimientos_etapa.filter(
             etapa__orden__lt=target.etapa.orden,
         ).update(estado="APROBADA")
-        WorkflowService.iniciar_etapa(target, self.admin)
+        target.refresh_from_db()
+        if target.estado == "PENDIENTE":
+            WorkflowService.iniciar_etapa(target, self.admin)
         target.refresh_from_db()
         return target
 
@@ -497,6 +501,93 @@ class DiplomadoTest(TestCase):
         self.assertEqual(orientacion["siguiente_accion"]["titulo"], "Documentos pendientes de revisión")
         self.assertEqual(orientacion["siguiente_accion"]["destino"], "#documentos")
 
+    def test_inscripcion_aprueba_y_abre_modulo_1_al_aprobar_el_octavo_requisito(self):
+        codigos = DOCUMENTS_BY_STAGE["INSCRIPCION"]
+        for codigo in codigos[:-1]:
+            self._crear_documento_inscripcion(codigo)
+        ultimo = self._crear_documento_inscripcion(codigos[-1], estado="ENV")
+        WorkflowService.iniciar_etapa(self.follow["INSCRIPCION"], self.admin)
+
+        DocumentoService().aprobar_documento(ultimo, self.admin)
+
+        self.follow["INSCRIPCION"].refresh_from_db()
+        self.follow["MODULO_1"].refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(self.follow["INSCRIPCION"].estado, "APROBADA")
+        self.assertEqual(self.follow["MODULO_1"].estado, "EN_PROCESO")
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+
+    def test_inscripcion_no_avanza_con_requisito_pendiente(self):
+        codigos = DOCUMENTS_BY_STAGE["INSCRIPCION"]
+        for codigo in codigos[:-1]:
+            self._crear_documento_inscripcion(codigo)
+        self._crear_documento_inscripcion(codigos[-1], estado="ENV")
+        WorkflowService.iniciar_etapa(self.follow["INSCRIPCION"], self.admin)
+
+        from apps.postulantes.inscripcion_auto import InscripcionAutoFinalizacionService
+
+        InscripcionAutoFinalizacionService.intentar_finalizar(self.post, self.admin)
+
+        self.follow["INSCRIPCION"].refresh_from_db()
+        self.follow["MODULO_1"].refresh_from_db()
+        self.assertEqual(self.follow["INSCRIPCION"].estado, "EN_PROCESO")
+        self.assertEqual(self.follow["MODULO_1"].estado, "PENDIENTE")
+
+    def test_inscripcion_no_avanza_con_requisito_observado_o_rechazado(self):
+        for estado in ("OBS", "REC"):
+            with self.subTest(estado=estado):
+                # Cada subprueba usa una postulación independiente para mantener
+                # aislados sus documentos y seguimientos.
+                student = CustomUser.objects.create_user(
+                    f"diplomado-student-{estado.lower()}-auto",
+                    password="x",
+                    role=Role.objects.get(codigo="ESTUDIANTE"),
+                    ci=f"DIP-{estado}-AUTO",
+                    ru=f"DIP-R-{estado}-AUTO",
+                )
+                postulacion = Postulacion.objects.create(
+                    codigo=f"DIP-{estado}-AUTO-{Postulacion.objects.count()}",
+                    estudiante=student,
+                    modalidad=self.post.modalidad,
+                    periodo=self.post.periodo,
+                    estado_actual=EstadoPostulacion.objects.get(codigo="REGISTRADA"),
+                )
+                seguimientos = {
+                    item.etapa.codigo: item
+                    for item in WorkflowService.inicializar_flujo(postulacion, self.admin)
+                }
+                for codigo in DOCUMENTS_BY_STAGE["INSCRIPCION"][:-1]:
+                    self._crear_documento_inscripcion(codigo, postulacion=postulacion)
+                self._crear_documento_inscripcion(
+                    DOCUMENTS_BY_STAGE["INSCRIPCION"][-1], estado=estado, postulacion=postulacion,
+                )
+                WorkflowService.iniciar_etapa(seguimientos["INSCRIPCION"], self.admin)
+
+                from apps.postulantes.inscripcion_auto import InscripcionAutoFinalizacionService
+
+                InscripcionAutoFinalizacionService.intentar_finalizar(postulacion, self.admin)
+
+                seguimientos["INSCRIPCION"].refresh_from_db()
+                seguimientos["MODULO_1"].refresh_from_db()
+                self.assertEqual(seguimientos["INSCRIPCION"].estado, "EN_PROCESO")
+                self.assertEqual(seguimientos["MODULO_1"].estado, "PENDIENTE")
+
+    def test_repetir_disparador_no_duplica_apertura_de_modulo_1(self):
+        from apps.postulantes.inscripcion_auto import InscripcionAutoFinalizacionService
+
+        for codigo in DOCUMENTS_BY_STAGE["INSCRIPCION"]:
+            self._crear_documento_inscripcion(codigo)
+        WorkflowService.iniciar_etapa(self.follow["INSCRIPCION"], self.admin)
+
+        InscripcionAutoFinalizacionService.intentar_finalizar(self.post, self.admin)
+        InscripcionAutoFinalizacionService.intentar_finalizar(self.post, self.admin)
+
+        self.follow["INSCRIPCION"].refresh_from_db()
+        self.follow["MODULO_1"].refresh_from_db()
+        self.assertEqual(self.follow["INSCRIPCION"].estado, "APROBADA")
+        self.assertEqual(self.follow["MODULO_1"].estado, "EN_PROCESO")
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_1").count(), 1)
+
     def test_orientacion_inscripcion_aprobada_retira_bloqueo_documental(self):
         for codigo in DOCUMENTS_BY_STAGE["INSCRIPCION"]:
             self._crear_documento_inscripcion(codigo)
@@ -572,6 +663,10 @@ class DiplomadoTest(TestCase):
     def test_orientacion_revision_monografia_aprobada_habilita_transicion(self):
         stage = self._iniciar_revision_monografia()
         self._crear_documento_inscripcion("MONOGRAFIA_DIPLOMADO")
+        for module in DiplomadoService.ensure_modules(self.post):
+            module.estado = DiplomadoModulo.Estado.APROBADO
+            module.nota = Decimal("66.00")
+            module.save(update_fields=["estado", "nota"])
 
         orientacion = self._orientacion(stage)
 
@@ -620,6 +715,307 @@ class DiplomadoTest(TestCase):
         self.assertEqual(module.estado, DiplomadoModulo.Estado.REPROBADO)
         with self.assertRaises(ValidationError):
             WorkflowService.aprobar_etapa(stage, self.admin)
+        self.follow["MODULO_2"].refresh_from_db()
+        self.assertEqual(self.follow["MODULO_2"].estado, "PENDIENTE")
+
+    def test_aprobar_modulo_1_inicia_modulo_2_sin_aprobarlo_y_es_idempotente(self):
+        stage = self._iniciar_etapa_modulo()
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+
+        aprobado = WorkflowService.aprobar_etapa(stage, self.admin)
+
+        self.follow["MODULO_2"].refresh_from_db()
+        self.follow["INSCRIPCION"].refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(self.follow["MODULO_2"].estado, "EN_PROCESO")
+        self.assertEqual(self.follow["MODULO_2"].abierta_por, self.admin)
+        self.assertEqual(self.follow["INSCRIPCION"].estado, "APROBADA")
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "MODULO_2")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(self.follow["MODULO_2"]))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_2").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_siguiente_modulo(aprobado, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, self.follow["MODULO_2"].pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_2").count(), 1)
+
+    def test_aprobar_modulo_2_inicia_modulo_3_solo_despues_de_aprobacion_admin_y_es_idempotente(self):
+        etapa_uno = self._iniciar_etapa_modulo("MODULO_1")
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_uno, self.admin)
+
+        etapa_dos = self.follow["MODULO_2"]
+        etapa_dos.refresh_from_db()
+        self.assertEqual(etapa_dos.estado, "EN_PROCESO")
+        self.assertEqual(self.follow["MODULO_3"].estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 2, Decimal("65"), self.admin)
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+        self.follow["MODULO_3"].refresh_from_db()
+        self.assertEqual(self.follow["MODULO_3"].estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 2, Decimal("66"), self.admin)
+        aprobado = WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+
+        etapa_tres = self.follow["MODULO_3"]
+        etapa_tres.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(etapa_tres.estado, "EN_PROCESO")
+        self.assertEqual(etapa_tres.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "MODULO_3")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(etapa_tres))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_3").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_siguiente_modulo(aprobado, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, etapa_tres.pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_3").count(), 1)
+
+    def test_aprobar_modulo_3_inicia_modulo_4_solo_despues_de_aprobacion_admin_y_es_idempotente(self):
+        etapa_uno = self._iniciar_etapa_modulo("MODULO_1")
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_uno, self.admin)
+
+        etapa_dos = self.follow["MODULO_2"]
+        DiplomadoService.set_module_result(self.post, 2, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+
+        etapa_tres = self.follow["MODULO_3"]
+        etapa_tres.refresh_from_db()
+        self.assertEqual(etapa_tres.estado, "EN_PROCESO")
+        self.assertEqual(self.follow["MODULO_4"].estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 3, Decimal("65"), self.admin)
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(etapa_tres, self.admin)
+        self.follow["MODULO_4"].refresh_from_db()
+        self.assertEqual(self.follow["MODULO_4"].estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 3, Decimal("66"), self.admin)
+        aprobado = WorkflowService.aprobar_etapa(etapa_tres, self.admin)
+
+        etapa_cuatro = self.follow["MODULO_4"]
+        etapa_cuatro.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(etapa_cuatro.estado, "EN_PROCESO")
+        self.assertEqual(etapa_cuatro.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "MODULO_4")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(etapa_cuatro))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_4").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_modulo_2(aprobado, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, etapa_cuatro.pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="MODULO_4").count(), 1)
+
+    def test_aprobar_modulo_4_inicia_taller_solo_despues_de_aprobacion_admin_y_es_idempotente(self):
+        etapa_uno = self._iniciar_etapa_modulo("MODULO_1")
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_uno, self.admin)
+
+        etapa_dos = self.follow["MODULO_2"]
+        DiplomadoService.set_module_result(self.post, 2, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+
+        etapa_tres = self.follow["MODULO_3"]
+        DiplomadoService.set_module_result(self.post, 3, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_tres, self.admin)
+
+        etapa_cuatro = self.follow["MODULO_4"]
+        etapa_cuatro.refresh_from_db()
+        taller = self.follow["TALLER_INVESTIGACION"]
+        self.assertEqual(etapa_cuatro.estado, "EN_PROCESO")
+        self.assertEqual(taller.estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 4, Decimal("65"), self.admin)
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(etapa_cuatro, self.admin)
+        taller.refresh_from_db()
+        self.assertEqual(taller.estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 4, Decimal("66"), self.admin)
+        aprobado = WorkflowService.aprobar_etapa(etapa_cuatro, self.admin)
+
+        taller.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(taller.estado, "EN_PROCESO")
+        self.assertEqual(taller.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "TALLER_INVESTIGACION")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(taller))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="TALLER_INVESTIGACION").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_modulo_2(aprobado, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, taller.pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="TALLER_INVESTIGACION").count(), 1)
+
+    def test_aprobar_taller_inicia_revision_monografia_solo_despues_de_aprobacion_admin_y_es_idempotente(self):
+        etapa_uno = self._iniciar_etapa_modulo("MODULO_1")
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_uno, self.admin)
+
+        etapa_dos = self.follow["MODULO_2"]
+        DiplomadoService.set_module_result(self.post, 2, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+
+        etapa_tres = self.follow["MODULO_3"]
+        DiplomadoService.set_module_result(self.post, 3, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_tres, self.admin)
+
+        etapa_cuatro = self.follow["MODULO_4"]
+        DiplomadoService.set_module_result(self.post, 4, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_cuatro, self.admin)
+
+        taller = self.follow["TALLER_INVESTIGACION"]
+        taller.refresh_from_db()
+        revision = self.follow["REVISION_MONOGRAFIA"]
+        self.assertEqual(taller.estado, "EN_PROCESO")
+        self.assertEqual(revision.estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 5, Decimal("65"), self.admin)
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(taller, self.admin)
+        revision.refresh_from_db()
+        self.assertEqual(revision.estado, "PENDIENTE")
+
+        DiplomadoService.set_module_result(self.post, 5, Decimal("66"), self.admin)
+        aprobado = WorkflowService.aprobar_etapa(taller, self.admin)
+
+        revision.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(revision.estado, "EN_PROCESO")
+        self.assertEqual(revision.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "REVISION_MONOGRAFIA")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(revision))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="REVISION_MONOGRAFIA").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_modulo_2(aprobado, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, revision.pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="REVISION_MONOGRAFIA").count(), 1)
+
+    def test_aprobar_revision_inicia_defensa_solo_con_cinco_modulos_aprobados_y_es_idempotente(self):
+        etapa_uno = self._iniciar_etapa_modulo("MODULO_1")
+        DiplomadoService.set_module_result(self.post, 1, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_uno, self.admin)
+
+        etapa_dos = self.follow["MODULO_2"]
+        DiplomadoService.set_module_result(self.post, 2, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_dos, self.admin)
+
+        etapa_tres = self.follow["MODULO_3"]
+        DiplomadoService.set_module_result(self.post, 3, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_tres, self.admin)
+
+        etapa_cuatro = self.follow["MODULO_4"]
+        DiplomadoService.set_module_result(self.post, 4, Decimal("66"), self.admin)
+        WorkflowService.aprobar_etapa(etapa_cuatro, self.admin)
+
+        taller = self.follow["TALLER_INVESTIGACION"]
+        DiplomadoService.set_module_result(self.post, 5, Decimal("66"), self.admin)
+
+        revision = self.follow["REVISION_MONOGRAFIA"]
+        WorkflowService.aprobar_etapa(taller, self.admin)
+        defensa = self.follow["DEFENSA_PUBLICA"]
+        revision.refresh_from_db()
+        self.assertEqual(revision.estado, "EN_PROCESO")
+        self.assertEqual(defensa.estado, "PENDIENTE")
+
+        # Falta la aprobación académica del quinto módulo: la defensa no puede
+        # iniciarse aunque la etapa de revisión reciba aprobación administrativa.
+        modulos = DiplomadoService.ensure_modules(self.post)
+        modulos[4].estado = DiplomadoModulo.Estado.PENDIENTE
+        modulos[4].nota = None
+        modulos[4].save(update_fields=["estado", "nota"])
+        self._crear_documento_inscripcion("MONOGRAFIA_DIPLOMADO")
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(revision, self.admin)
+
+        revision.refresh_from_db()
+        defensa.refresh_from_db()
+        self.assertEqual(revision.estado, "EN_PROCESO")
+        self.assertEqual(defensa.estado, "PENDIENTE")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(defensa))
+
+        modulos[4].estado = DiplomadoModulo.Estado.APROBADO
+        modulos[4].nota = Decimal("66.00")
+        modulos[4].save(update_fields=["estado", "nota"])
+        aprobado_revision = WorkflowService.aprobar_etapa(revision, self.admin)
+        resultado = DiplomadoService.autoabrir_modulo_2(aprobado_revision, self.admin)
+
+        defensa.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(resultado.pk, defensa.pk)
+        self.assertEqual(defensa.estado, "EN_PROCESO")
+        self.assertEqual(defensa.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "DEFENSA_PUBLICA")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(defensa))
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="DEFENSA_PUBLICA").count(), 1)
+
+        resultado_repetido = DiplomadoService.autoabrir_modulo_2(aprobado_revision, self.admin)
+
+        self.assertEqual(resultado_repetido.pk, defensa.pk)
+        self.assertEqual(self.post.seguimientos_etapa.filter(etapa__codigo="DEFENSA_PUBLICA").count(), 1)
+
+    def test_revision_no_inicia_defensa_sin_aprobacion_administrativa(self):
+        modulos = DiplomadoService.ensure_modules(self.post)
+        for module in modulos:
+            module.estado = DiplomadoModulo.Estado.APROBADO
+            module.nota = Decimal("66.00")
+            module.save(update_fields=["estado", "nota"])
+
+        revision = self.follow["REVISION_MONOGRAFIA"]
+        defensa = self.follow["DEFENSA_PUBLICA"]
+        defensa.refresh_from_db()
+        self.assertEqual(revision.estado, "PENDIENTE")
+        self.assertEqual(defensa.estado, "PENDIENTE")
+        self.assertIsNone(DiplomadoService.autoabrir_modulo_2(revision, self.admin))
+        defensa.refresh_from_db()
+        self.assertEqual(defensa.estado, "PENDIENTE")
+
+    def test_aprobacion_revision_no_inicia_defensa_si_falta_cualquier_modulo(self):
+        modulos = DiplomadoService.ensure_modules(self.post)
+        for module in modulos:
+            module.estado = DiplomadoModulo.Estado.APROBADO
+            module.nota = Decimal("66.00")
+            module.save(update_fields=["estado", "nota"])
+        revision = self.follow["REVISION_MONOGRAFIA"]
+        self.post.seguimientos_etapa.filter(
+            etapa__orden__lt=revision.etapa.orden,
+        ).update(estado="APROBADA")
+        revision.estado = "EN_PROCESO"
+        revision.save(update_fields=["estado"])
+        self._crear_documento_inscripcion("MONOGRAFIA_DIPLOMADO")
+        defensa = self.follow["DEFENSA_PUBLICA"]
+        for module in modulos:
+            with self.subTest(module=module.orden):
+                module.estado = DiplomadoModulo.Estado.PENDIENTE
+                module.nota = None
+                module.save(update_fields=["estado", "nota"])
+                with self.assertRaises(ValidationError):
+                    WorkflowService.aprobar_etapa(revision, self.admin)
+
+                revision.refresh_from_db()
+                defensa.refresh_from_db()
+                self.assertEqual(revision.estado, "EN_PROCESO")
+                self.assertEqual(defensa.estado, "PENDIENTE")
+                self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(defensa))
+
+                module.estado = DiplomadoModulo.Estado.APROBADO
+                module.nota = Decimal("66.00")
+                module.save(update_fields=["estado", "nota"])
 
     def test_notas_66_y_100_aprueban_modulo(self):
         stage = self._iniciar_etapa_modulo()
@@ -781,6 +1177,8 @@ class DiplomadoTest(TestCase):
 
         with self.assertRaisesMessage(ValidationError, "EVENTO_DEFENSA_PUBLICA"):
             WorkflowService.aprobar_etapa(stage, self.admin)
+        self.follow["CIERRE_DOCUMENTAL"].refresh_from_db()
+        self.assertEqual(self.follow["CIERRE_DOCUMENTAL"].estado, "PENDIENTE")
 
     def test_aprobacion_manual_defensa_bloqueada_sin_resultado_consolidado(self):
         stage = self._iniciar_defensa_publica()
@@ -789,6 +1187,19 @@ class DiplomadoTest(TestCase):
 
         with self.assertRaisesMessage(ValidationError, "RESULTADO_FINAL_DEFENSA_PUBLICA"):
             WorkflowService.aprobar_etapa(stage, self.admin)
+        self.follow["CIERRE_DOCUMENTAL"].refresh_from_db()
+        self.assertEqual(self.follow["CIERRE_DOCUMENTAL"].estado, "PENDIENTE")
+
+    def test_aprobacion_defensa_bloqueada_sin_documentos_requeridos_no_inicia_cierre(self):
+        stage = self._iniciar_defensa_publica()
+        evento = self._crear_evento_defensa(stage)
+        self._crear_resultado_consolidado(evento, 90)
+
+        with self.assertRaises(ValidationError):
+            WorkflowService.aprobar_etapa(stage, self.admin)
+
+        self.follow["CIERRE_DOCUMENTAL"].refresh_from_db()
+        self.assertEqual(self.follow["CIERRE_DOCUMENTAL"].estado, "PENDIENTE")
 
     def test_aprobacion_defensa_no_acepta_resultado_de_intento_anterior(self):
         stage = self._iniciar_defensa_publica()
@@ -809,6 +1220,42 @@ class DiplomadoTest(TestCase):
 
         with self.assertRaisesMessage(ValidationError, "no es aprobatorio"):
             WorkflowService.aprobar_etapa(stage, self.admin)
+        self.follow["CIERRE_DOCUMENTAL"].refresh_from_db()
+        self.assertEqual(self.follow["CIERRE_DOCUMENTAL"].estado, "PENDIENTE")
+
+    def test_aprobacion_admin_defensa_inicia_cierre_documental_solo_con_requisitos_y_es_idempotente(self):
+        stage = self._iniciar_defensa_publica()
+        self._crear_documentos_defensa()
+        evento = self._crear_evento_defensa(stage)
+        self._crear_resultado_consolidado(evento, 90)
+        cierre = self.follow["CIERRE_DOCUMENTAL"]
+
+        cierre.refresh_from_db()
+        self.assertEqual(stage.estado, "EN_PROCESO")
+        self.assertEqual(cierre.estado, "PENDIENTE")
+
+        aprobado = WorkflowService.aprobar_etapa(stage, self.admin)
+
+        cierre.refresh_from_db()
+        self.post.refresh_from_db()
+        self.assertEqual(aprobado.estado, "APROBADA")
+        self.assertEqual(cierre.estado, "EN_PROCESO")
+        self.assertEqual(cierre.abierta_por, self.admin)
+        self.assertEqual(self.post.estado_actual.codigo, "EN_PROCESO")
+        self.assertEqual(DiplomadoService.overview(self.post)["etapa_actual"], "CIERRE_DOCUMENTAL")
+        self.assertNotIn("iniciar", WorkflowService.obtener_acciones_permitidas(cierre))
+        self.assertEqual(
+            self.post.seguimientos_etapa.filter(etapa__codigo="CIERRE_DOCUMENTAL").count(), 1,
+        )
+
+        resultado_repetido = DiplomadoService.autoabrir_modulo_2(aprobado, self.admin)
+
+        cierre.refresh_from_db()
+        self.assertEqual(resultado_repetido.pk, cierre.pk)
+        self.assertEqual(cierre.estado, "EN_PROCESO")
+        self.assertEqual(
+            self.post.seguimientos_etapa.filter(etapa__codigo="CIERRE_DOCUMENTAL").count(), 1,
+        )
 
     def test_aprobacion_defensa_admite_resultado_consolidado_aprobatorio(self):
         stage = self._iniciar_defensa_publica()
