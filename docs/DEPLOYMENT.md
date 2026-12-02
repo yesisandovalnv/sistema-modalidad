@@ -12,7 +12,7 @@ El contenedor Docker usa `docker/backend/entrypoint.sh`: espera PostgreSQL, apli
 
 En un servicio Render que ejecuta el repositorio directamente, configure el Start Command del backend como `sh docker/backend/entrypoint.sh`. El servicio debe recibir las variables `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST` y `DB_PORT` de la base PostgreSQL de producción, porque Django no consume `DATABASE_URL` directamente. Configure `DJANGO_ENV=production`, `DJANGO_SUPERUSER_USERNAME=admin` y `DJANGO_SUPERUSER_PASSWORD` como secreto privado. El comando de bootstrap solo crea la cuenta cuando no existe; no cambia una cuenta existente. Retire la variable de contraseña después de confirmar el primer arranque y cambie la contraseña desde Django Admin (`/admin/password_change/`).
 
-Docker Compose incluido está orientado a desarrollo: monta el repositorio, usa `runserver` y Vite dev server. No debe tratarse como imagen productiva sin servidor WSGI, servidor estático y almacenamiento persistente de media.
+Docker Compose incluido está orientado a desarrollo: monta el repositorio, usa `runserver` y Vite dev server. Su bootstrap local crea `admin` con `admin@password.com` si la cuenta aún no existe. La ruta local solo se activa con `DJANGO_ENV=development`; en producción se conservan exclusivamente las variables privadas `DJANGO_SUPERUSER_*` descritas arriba, y no se deben configurar en Coolify las variables `DJANGO_LOCAL_SUPERUSER_*`. No debe tratarse Compose como imagen productiva sin servidor WSGI, servidor estático y almacenamiento persistente de media.
 
 ## Backup y restauración
 

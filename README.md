@@ -16,11 +16,13 @@ npm ci
 npm run dev
 ```
 
-Para iniciar normalmente con Docker:
+Para iniciar en una computadora nueva con Docker, basta ejecutar:
 
 ```powershell
 docker compose up -d
 ```
+
+En el entorno local de Compose se crea `admin` con contraseña `admin@password.com` al primer arranque. Si `admin` ya existe, el bootstrap conserva su contraseña y sus datos. Estas credenciales locales no se usan en producción ni en Coolify.
 
 URLs predeterminadas: frontend `http://localhost:15174/` y backend `http://localhost:19001/`. La administración de Django está disponible en `http://localhost:19001/admin/`; salud: `GET /api/health/`; OpenAPI: `GET /api/schema/`.
 

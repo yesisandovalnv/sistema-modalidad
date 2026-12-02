@@ -6,15 +6,25 @@ from django.db import IntegrityError, transaction
 
 
 class Command(BaseCommand):
-    help = "Crea el superusuario inicial de producción si no existe."
+    help = "Crea el superusuario inicial configurado si no existe."
 
     def handle(self, *args, **options):
-        if os.environ.get("DJANGO_ENV") != "production":
-            self.stdout.write("Bootstrap omitido fuera de producción.")
+        environment = os.environ.get("DJANGO_ENV")
+        if environment == "production":
+            username = os.environ.get("DJANGO_SUPERUSER_USERNAME")
+            password = os.environ.get("DJANGO_SUPERUSER_PASSWORD")
+            email = os.environ.get("DJANGO_SUPERUSER_EMAIL", "")
+        elif (
+            environment == "development"
+            and os.environ.get("DJANGO_LOCAL_SUPERUSER_BOOTSTRAP", "").lower() == "true"
+        ):
+            username = os.environ.get("DJANGO_LOCAL_SUPERUSER_USERNAME")
+            password = os.environ.get("DJANGO_LOCAL_SUPERUSER_PASSWORD")
+            email = ""
+        else:
+            self.stdout.write("Bootstrap omitido para este entorno.")
             return
 
-        username = os.environ.get("DJANGO_SUPERUSER_USERNAME")
-        password = os.environ.get("DJANGO_SUPERUSER_PASSWORD")
         if not username and not password:
             self.stdout.write("Bootstrap omitido: no se configuraron credenciales.")
             return
@@ -37,7 +47,7 @@ class Command(BaseCommand):
                     return
                 manager.create_superuser(
                     username=username,
-                    email=os.environ.get("DJANGO_SUPERUSER_EMAIL", ""),
+                    email=email,
                     password=password,
                 )
         except IntegrityError:
