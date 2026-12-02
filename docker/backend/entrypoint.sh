@@ -22,26 +22,13 @@ done
 echo "Aplicando migraciones..."
 python manage.py migrate
 
-echo "Creando administrador si no existe..."
-python - <<'PY'
-import os
-import django
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')
-django.setup()
-from django.contrib.auth import get_user_model
-User = get_user_model()
-username = os.environ.get('DJANGO_SUPERUSER_USERNAME')
-email = os.environ.get('DJANGO_SUPERUSER_EMAIL')
-password = os.environ.get('DJANGO_SUPERUSER_PASSWORD')
-if username and password and not User.objects.filter(username=username).exists():
-    User.objects.create_superuser(
-        username=username,
-        email=email or '',
-        password=password,
-        ci=(os.environ.get('DJANGO_SUPERUSER_CI') or f"AUTO-{username}")[:20],
-        ru=(os.environ.get('DJANGO_SUPERUSER_RU') or f"AUTO-RU-{username}")[:20],
-    )
-PY
-
+echo "Preparando superusuario inicial si corresponde..."
+python manage.py bootstrap_superuser
 echo "Iniciando backend..."
+if [ "$#" -gt 0 ]; then
+  exec "$@"
+fi
+if [ "$DJANGO_ENV" = "production" ]; then
+  exec gunicorn core.wsgi:application --bind "0.0.0.0:${PORT:-8000}"
+fi
 exec python manage.py runserver 0.0.0.0:8000
