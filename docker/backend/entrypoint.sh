@@ -29,6 +29,8 @@ if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
 if [ "$DJANGO_ENV" = "production" ]; then
+  echo "Recolectando archivos estáticos..."
+  python manage.py collectstatic --noinput
   exec gunicorn core.wsgi:application --bind "0.0.0.0:${PORT:-8000}"
 fi
 exec python manage.py runserver 0.0.0.0:8000
