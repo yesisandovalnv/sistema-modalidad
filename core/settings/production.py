@@ -17,6 +17,9 @@ MIDDLEWARE.insert(
     MIDDLEWARE.index('django.middleware.security.SecurityMiddleware') + 1,
     'whitenoise.middleware.WhiteNoiseMiddleware',
 )
+# Servir también desde los static/ de cada app: no depende de que STATIC_ROOT
+# sobreviva al montaje de volúmenes del despliegue.
+WHITENOISE_USE_FINDERS = True
 STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
     'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage'},
